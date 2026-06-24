@@ -2,26 +2,39 @@
 
 ## 发现弧
 
-问题：Transformer 推理的最小单元是什么？
+第一步不解释 Transformer 内部结构，只回答一个更基础的问题：一次推理到底需要哪些外部组件？
 
-实现：不用 `model.generate()`，手写一个 greedy decode 循环。每一步把当前完整 prefix 送进 `model.forward()`，取最后一个位置的 logits，选择 argmax token，再把 token 追加到 prefix。
+这个脚本从真实 Hugging Face 模型开始：
 
-验证：手写 generator 与 `ToyTransformer.generate()` 逐 token 完全一致。
+- `AutoTokenizer`：把文本 prompt 变成 token ids。
+- `AutoModelForCausalLM`：加载 `Qwen/Qwen3-0.6B`。
+- `device`：选择 `cpu`、`mps`、`cuda` 或 `auto`。
+- `model.generate()`：先用框架内置生成器跑通单请求推理。
+- metrics：记录输入 token 数、输出 token 数、总耗时和 tokens/s。
 
 ## 运行
 
 ```bash
-uv run pytest tests/test_step01_single_request.py
+uv run python examples/step01_single_request.py --device auto --max-new-tokens 32
+```
+
+在 Apple Silicon 上可以显式使用：
+
+```bash
+uv run python examples/step01_single_request.py --device mps
 ```
 
 ## Benchmark 观察
 
-这个版本没有 KV cache。生成 4 个新 token，prompt 长度为 3 时，每一步分别计算 3、4、5、6 个 token，总计算 token 数是 18。
+这一阶段的指标很简单：
 
-```text
-3 + 4 + 5 + 6 = 18
-```
+| 指标 | 含义 |
+| --- | --- |
+| `input_tokens` | prompt 被 tokenizer 切成多少 token |
+| `output_tokens` | 生成了多少新 token |
+| `elapsed_seconds` | 整个 `model.generate()` 的墙钟时间 |
+| `tokens_per_second` | `output_tokens / elapsed_seconds` |
 
 ## 暴露的限制
 
-无 cache 的单请求推理会重复计算已经出现过的 prefix。这个限制可以量化为：生成长度越长，重复计算越多。下一步自然要把已经算过的 key/value 保存起来，让 decode 每步只输入 1 个新 token。
+`model.generate()` 把 prefill、decode、KV cache 和停止条件都藏起来了。我们知道推理跑通了，也知道总速度，但不知道时间花在 prompt 处理还是逐 token decode 上。下一步自然要拆开 profile：分别测 prefill 和 decode。

@@ -1,0 +1,18 @@
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_step01_help_runs_without_loading_model() -> None:
+    result = subprocess.run(
+        [sys.executable, "examples/step01_single_request.py", "--help"],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    assert "--model-id" in result.stdout
+    assert "--device" in result.stdout
