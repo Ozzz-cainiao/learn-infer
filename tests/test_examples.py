@@ -29,3 +29,16 @@ def test_step02_help_runs_without_loading_model() -> None:
 
     assert "--max-new-tokens" in result.stdout
     assert "--device" in result.stdout
+
+
+def test_step03_help_runs_without_loading_model() -> None:
+    result = subprocess.run(
+        [sys.executable, "examples/step03_static_batch.py", "--help"],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    assert "--new-tokens" in result.stdout
+    assert "--prompts" in result.stdout
