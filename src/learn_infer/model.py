@@ -27,7 +27,14 @@ class TransformerWeights:
 @dataclass(frozen=True, slots=True)
 class ForwardOutput:
     logits: Matrix
+    cache: "KVCache"
     computed_tokens: TokenCount
+
+
+@dataclass(frozen=True, slots=True)
+class KVCache:
+    keys: Matrix
+    values: Matrix
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,17 +54,26 @@ class ToyTransformer:
         )
         return cls(weights=weights)
 
-    def forward(self, token_ids: TokenSequence) -> ForwardOutput:
-        hidden = _input_embeddings(self.weights, token_ids, TokenCount(0))
+    def forward(
+        self,
+        token_ids: TokenSequence,
+        cache: KVCache | None = None,
+    ) -> ForwardOutput:
+        past_tokens = TokenCount(0 if cache is None else len(cache.keys))
+        hidden = _input_embeddings(self.weights, token_ids, past_tokens)
         queries = _matmul(hidden, self.weights.query_projection)
         keys = _matmul(hidden, self.weights.key_projection)
         values = _matmul(hidden, self.weights.value_projection)
-        context = _causal_attention(queries, keys, values)
+        context, next_cache = _causal_attention(queries, keys, values, cache)
         logits = _matmul(
             _matmul(context, self.weights.output_projection),
             self.weights.lm_head,
         )
-        return ForwardOutput(logits=logits, computed_tokens=TokenCount(len(token_ids)))
+        return ForwardOutput(
+            logits=logits,
+            cache=next_cache,
+            computed_tokens=TokenCount(len(token_ids)),
+        )
 
     def generate(
         self,
@@ -111,17 +127,25 @@ def _causal_attention(
     queries: Matrix,
     keys: Matrix,
     values: Matrix,
-) -> Matrix:
+    cache: KVCache | None,
+) -> tuple[Matrix, KVCache]:
     rows: list[Vector] = []
+    empty: Matrix = ()
+    previous_keys = empty if cache is None else cache.keys
+    previous_values = empty if cache is None else cache.values
+    all_keys = (*previous_keys, *keys)
+    all_values = (*previous_values, *values)
+    past_tokens = len(previous_keys)
     width = len(queries[0])
     for position, query in enumerate(queries):
-        visible_keys = keys[: position + 1]
-        visible_values = values[: position + 1]
+        visible_tokens = past_tokens + position + 1
+        visible_keys = all_keys[:visible_tokens]
+        visible_values = all_values[:visible_tokens]
         weights = _softmax(
             tuple(_dot(key, query) / sqrt(width) for key in visible_keys),
         )
         rows.append(_weighted_sum(weights, visible_values))
-    return tuple(rows)
+    return tuple(rows), KVCache(keys=all_keys, values=all_values)
 
 
 def _matmul(left: Matrix, right: Matrix) -> Matrix:
