@@ -1,0 +1,234 @@
+diff --git a/docs/step02-prefill-decode-profile.md b/docs/step02-prefill-decode-profile.md
+new file mode 100644
+index 0000000..6dea1d9
+--- /dev/null
++++ b/docs/step02-prefill-decode-profile.md
+@@ -0,0 +1,31 @@
++# Step 2: Profile Prefill / Decode
++
++## 发现弧
++
++Step 1 跑通了真实模型推理，但 `model.generate()` 把关键过程包在一起。Step 2 直接调用 `model(...)`，把推理拆成两个阶段：
++
++- Prefill：完整 prompt 输入模型，得到第一步 logits 和 `past_key_values`。
++- Decode：之后每一步只输入上一个新 token，并复用 KV cache。
++
++这样学员能第一次看到：推理不是只有“生成文本”，而是 prompt 处理和逐 token 生成两段成本。
++
++## 运行
++
++```bash
++uv run python examples/step02_profile_prefill_decode.py --device auto --max-new-tokens 32
++```
++
++## Benchmark 观察
++
++脚本输出：
++
++| 指标 | 含义 |
++| --- | --- |
++| `prefill_seconds` | prompt 全量前向的时间 |
++| `decode_seconds` | 逐 token decode 的总时间 |
++| `tokens_per_second` | 输出 token 数除以总推理时间 |
++| `device_memory_mb` | CUDA/MPS 上的设备内存占用 |
++
++## 暴露的限制
++
++KV cache 让 decode 每步只输入一个 token，但现在仍然只有一个请求。即使有 GPU/MPS，decode 阶段每步的 batch 维度仍然是 1，硬件利用率通常不高。下一步自然要把多个请求放在同一个 batch 里。
+diff --git a/examples/step02_profile_prefill_decode.py b/examples/step02_profile_prefill_decode.py
+new file mode 100644
+index 0000000..a9f6ffe
+--- /dev/null
++++ b/examples/step02_profile_prefill_decode.py
+@@ -0,0 +1,170 @@
++from __future__ import annotations
++
++import argparse
++import sys
++import time
++from dataclasses import dataclass
++from typing import Literal
++
++import torch
++from transformers import AutoModelForCausalLM, AutoTokenizer
++
++DeviceName = Literal["auto", "cpu", "mps", "cuda"]
++
++DEFAULT_MODEL_ID = "Qwen/Qwen3-0.6B"
++DEFAULT_PROMPT = "用三句话解释 prefill 和 decode 的区别。"
++
++
++@dataclass(frozen=True, slots=True)
++class RunConfig:
++    model_id: str
++    device: DeviceName
++    prompt: str
++    max_new_tokens: int
++
++
++@dataclass(frozen=True, slots=True)
++class ProfileMetrics:
++    input_tokens: int
++    output_tokens: int
++    prefill_seconds: float
++    decode_seconds: float
++    decode_tokens_per_second: float
++    memory_mb: float | None
++
++
++def parse_args() -> RunConfig:
++    parser = argparse.ArgumentParser()
++    parser.add_argument("--model-id", default=DEFAULT_MODEL_ID)
++    parser.add_argument(
++        "--device", choices=("auto", "cpu", "mps", "cuda"), default="auto"
++    )
++    parser.add_argument("--prompt", default=DEFAULT_PROMPT)
++    parser.add_argument("--max-new-tokens", type=int, default=32)
++    args = parser.parse_args()
++    return RunConfig(
++        model_id=args.model_id,
++        device=args.device,
++        prompt=args.prompt,
++        max_new_tokens=args.max_new_tokens,
++    )
++
++
++def resolve_device(requested: DeviceName) -> torch.device:
++    match requested:
++        case "cpu":
++            return torch.device("cpu")
++        case "mps":
++            return torch.device("mps")
++        case "cuda":
++            return torch.device("cuda")
++        case "auto":
++            if torch.cuda.is_available():
++                return torch.device("cuda")
++            if torch.backends.mps.is_available():
++                return torch.device("mps")
++            return torch.device("cpu")
++
++
++def dtype_for(device: torch.device) -> torch.dtype:
++    if device.type == "cpu":
++        return torch.float32
++    return torch.float16
++
++
++def synchronize(device: torch.device) -> None:
++    if device.type == "cuda":
++        torch.cuda.synchronize()
++    if device.type == "mps":
++        torch.mps.synchronize()
++
++
++def device_memory_mb(device: torch.device) -> float | None:
++    match device.type:
++        case "cuda":
++            return torch.cuda.max_memory_allocated() / 1024 / 1024
++        case "mps":
++            return torch.mps.current_allocated_memory() / 1024 / 1024
++        case _:
++            return None
++
++
++def main() -> None:
++    config = parse_args()
++    device = resolve_device(config.device)
++    tokenizer = AutoTokenizer.from_pretrained(config.model_id)
++    model = AutoModelForCausalLM.from_pretrained(
++        config.model_id,
++        dtype=dtype_for(device),
++    ).to(device)
++    model.eval()
++
++    inputs = tokenizer(config.prompt, return_tensors="pt").to(device)
++    generated = inputs.input_ids
++    attention_mask = inputs.attention_mask
++
++    synchronize(device)
++    prefill_start = time.perf_counter()
++    with torch.inference_mode():
++        outputs = model(
++            input_ids=generated,
++            attention_mask=attention_mask,
++            use_cache=True,
++        )
++    synchronize(device)
++    prefill_seconds = time.perf_counter() - prefill_start
++
++    past_key_values = outputs.past_key_values
++    next_token = outputs.logits[:, -1, :].argmax(dim=-1, keepdim=True)
++    generated = torch.cat((generated, next_token), dim=-1)
++
++    synchronize(device)
++    decode_start = time.perf_counter()
++    with torch.inference_mode():
++        for _ in range(config.max_new_tokens - 1):
++            attention_mask = torch.cat(
++                (attention_mask, torch.ones_like(next_token)),
++                dim=-1,
++            )
++            outputs = model(
++                input_ids=next_token,
++                attention_mask=attention_mask,
++                past_key_values=past_key_values,
++                use_cache=True,
++            )
++            past_key_values = outputs.past_key_values
++            next_token = outputs.logits[:, -1, :].argmax(dim=-1, keepdim=True)
++            generated = torch.cat((generated, next_token), dim=-1)
++    synchronize(device)
++    decode_seconds = time.perf_counter() - decode_start
++
++    metrics = ProfileMetrics(
++        input_tokens=int(inputs.input_ids.shape[-1]),
++        output_tokens=config.max_new_tokens,
++        prefill_seconds=prefill_seconds,
++        decode_seconds=decode_seconds,
++        decode_tokens_per_second=config.max_new_tokens
++        / (prefill_seconds + decode_seconds),
++        memory_mb=device_memory_mb(device),
++    )
++    text = tokenizer.decode(generated[0], skip_special_tokens=True)
++
++    write_line(f"model={config.model_id}")
++    write_line(f"device={device.type}")
++    write_line(f"input_tokens={metrics.input_tokens}")
++    write_line(f"output_tokens={metrics.output_tokens}")
++    write_line(f"prefill_seconds={metrics.prefill_seconds:.3f}")
++    write_line(f"decode_seconds={metrics.decode_seconds:.3f}")
++    write_line(f"tokens_per_second={metrics.decode_tokens_per_second:.2f}")
++    if metrics.memory_mb is not None:
++        write_line(f"device_memory_mb={metrics.memory_mb:.1f}")
++    write_line("")
++    write_line(text)
++
++
++def write_line(text: str) -> None:
++    _ = sys.stdout.write(f"{text}\n")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/test_examples.py b/tests/test_examples.py
+index 01a9b84..d68994b 100644
+--- a/tests/test_examples.py
++++ b/tests/test_examples.py
+@@ -16,3 +16,16 @@ def test_step01_help_runs_without_loading_model() -> None:
+ 
+     assert "--model-id" in result.stdout
+     assert "--device" in result.stdout
++
++
++def test_step02_help_runs_without_loading_model() -> None:
++    result = subprocess.run(
++        [sys.executable, "examples/step02_profile_prefill_decode.py", "--help"],
++        cwd=ROOT,
++        check=True,
++        capture_output=True,
++        text=True,
++    )
++
++    assert "--max-new-tokens" in result.stdout
++    assert "--device" in result.stdout
